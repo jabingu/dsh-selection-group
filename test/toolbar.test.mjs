@@ -392,6 +392,139 @@ function pressSidechat(window, document, { pollMs } = {}) {
   button.click()
 }
 
+function stubNativeSidechat(context, { origin = 'main', draftResult = 'applied' } = {}) {
+  const childId = 'session-side/native'
+  const binding = { sessionId: childId }
+  const events = []
+  const tabs = []
+  const byId = { 'session-test': { origin } }
+  const listListeners = new Set()
+  const mountedListeners = new Set()
+  let mounted = 'session-test'
+  let resolveFork
+  const fork = new Promise(resolve => { resolveFork = resolve })
+  const remote = {
+    fork: (args) => { events.push(['fork', args]); return fork },
+    archiveUnused: (args) => { events.push(['archive', args]) },
+  }
+  const sidebar = {
+    mounted: {
+      getSnapshot: () => mounted,
+      subscribe: callback => { mountedListeners.add(callback); return () => mountedListeners.delete(callback) },
+    },
+    tabsIn: () => tabs,
+    openResourceIn: (owner, contentId, options) => {
+      events.push(['open', owner, contentId, options])
+      tabs.push({ contentId })
+    },
+  }
+  context.sessions.list.getSnapshot = () => ({ current: 'session-test', byId })
+  context.sessions.list.subscribe = callback => { listListeners.add(callback); return () => listListeners.delete(callback) }
+  context.sessions.retain = (sessionId, options) => {
+    events.push(['retain', sessionId, options])
+    return { binding, release: () => events.push(['release']) }
+  }
+  context.conversation.input.requestDraftInitialization = (target, options) => {
+    events.push(['draft', target, options])
+    return draftResult
+  }
+  const get = context.get
+  context.get = name => ({
+    'remote.sidechat': remote, sidebarRight: sidebar, sidebarRightTabs: { get: kind => kind === 'sidechat' ? {} : undefined },
+  })[name] ?? get(name)
+
+  return {
+    childId, binding, events, listListeners, mountedListeners,
+    resolve: (result = { ok: true, value: { sessionId: childId } }) => resolveFork(result),
+    announce: () => {
+      byId[childId] = { origin: 'side' }
+      for (const callback of listListeners) callback()
+    },
+    hideSource: () => {
+      mounted = undefined
+      for (const callback of mountedListeners) callback()
+    },
+  }
+}
+
+test('native side chat waits for the child, seeds its plain-text draft and opens the official tab', async (t) => {
+  const { window, document, mod } = boot()
+  const { context, openedTabs } = stubContext()
+  const native = stubNativeSidechat(context)
+  const requests = stubFetch(window, new Error('unexpected legacy request'))
+  t.after(mod.apply(context))
+  const baseline = native.listListeners.size
+  pressSidechat(window, document)
+  const beforeResponse = native.listListeners.size
+  native.resolve()
+  assert.ok(await waitFor(() => native.listListeners.size === beforeResponse + 1), 'waits for the child after the fork')
+  assert.deepEqual(native.events.map(([event]) => event), ['fork'])
+  native.announce()
+  assert.ok(await waitFor(() => window.__DSH_SELECTION_GROUP__.sidechatLast === 'inserted'))
+  assert.deepEqual(JSON.parse(JSON.stringify(native.events)), [
+    ['fork', { sessionId: 'session-test', titlePrefix: '侧边对话' }],
+    ['retain', native.childId, { source: 'sidechat', facets: { conversation: true }, connection: false }],
+    ['draft', native.binding, { prompt: 'my own question', whenDraftExists: 'append' }],
+    ['open', 'session-test', 'dsh-resource://sidechat/session/session-side%2Fnative', { kind: 'sidechat' }],
+    ['release'],
+  ])
+  assert.equal(native.events[2][1], native.binding)
+  assert.equal(window.__DSH_SELECTION_GROUP__.sidechatService, 'native')
+  assert.equal(requests.length, 0)
+  assert.equal(openedTabs.length, 0)
+  assert.equal(native.listListeners.size, baseline)
+  assert.equal(native.mountedListeners.size, 0)
+})
+
+test('a late native fork is archived if the source is no longer on screen', async (t) => {
+  const { window, document, mod } = boot()
+  const { context } = stubContext({ sidebar: false })
+  const native = stubNativeSidechat(context)
+  t.after(mod.apply(context))
+  pressSidechat(window, document)
+  native.hideSource()
+  native.resolve()
+  assert.ok(await waitFor(() => native.events.length === 2))
+  assert.deepEqual(JSON.parse(JSON.stringify(native.events[1])), ['archive', { sessionId: native.childId }])
+  assert.equal(native.mountedListeners.size, 0)
+  assert.equal(document.getElementById('dsh-selection-group-sidechat-notice'), null)
+})
+
+test('a refused native draft releases the child and reports failure without a legacy retry', async (t) => {
+  const { window, document, mod } = boot()
+  const { context } = stubContext()
+  const native = stubNativeSidechat(context, { draftResult: 'blocked' })
+  const requests = stubFetch(window, new Error('unexpected legacy request'))
+  t.after(mod.apply(context))
+  pressSidechat(window, document)
+  native.announce()
+  native.resolve()
+  assert.ok(await waitFor(() => native.events.at(-1)?.[0] === 'archive'))
+  assert.deepEqual(native.events.map(([event]) => event), ['fork', 'retain', 'draft', 'release', 'archive'])
+  assert.match(window.__DSH_SELECTION_GROUP__.sidechatLastError, /refused the draft/)
+  assert.equal(requests.length, 0)
+})
+
+test('native side chats cannot fork from a side conversation', (t) => {
+  const { window, document, mod } = boot()
+  const { context } = stubContext()
+  const native = stubNativeSidechat(context, { origin: 'side' })
+  t.after(mod.apply(context))
+  select(window, 'user-line')
+  assert.equal(document.querySelector(`[${ACTION_ATTR}="sidechat"]`), null)
+  assert.ok(document.querySelector(`[${ACTION_ATTR}="quote"]`))
+  assert.deepEqual(native.events, [])
+})
+
+test('Better Sidebar 0.35+ alone offers no removed legacy side chat action', (t) => {
+  const { window, document, mod } = boot()
+  const { context } = stubContext({ sidebar: { version: '0.35.1', openTab: () => assert.fail('legacy tab') } })
+  t.after(mod.apply(context))
+  select(window, 'user-line')
+  assert.equal(document.querySelector(`[${ACTION_ATTR}="sidechat"]`), null)
+  assert.ok(document.querySelector(`[${ACTION_ATTR}="quote"]`))
+})
+
 /**
  * Mount a stand-in for the neighbour's Side Chat composer, shaped exactly the
  * way that plugin builds it: a card whose first child is the send button and
@@ -2408,6 +2541,21 @@ test('side chat recovery after streaming places the original cross-message excer
   document.querySelector(`[${ACTION_ATTR}="sidechat"]`).click()
   assert.ok(await waitFor(() => field.value === text))
   dispose()
+})
+
+test('native side chat restores the original cross-message excerpt after streaming', async (t) => {
+  const { window, document, mod } = boot()
+  const { context } = stubContext({ sidebar: false })
+  const native = stubNativeSidechat(context)
+  t.after(mod.apply(context))
+  const text = selectAcrossMessages(window)
+  document.getElementById('assistant-line').textContent = 'a streaming replacement'
+  document.dispatchEvent(new window.Event('selectionchange'))
+  document.querySelector(`[${ACTION_ATTR}="sidechat"]`).click()
+  native.announce()
+  native.resolve()
+  assert.ok(await waitFor(() => window.__DSH_SELECTION_GROUP__.sidechatLast === 'inserted'))
+  assert.equal(native.events.find(([event]) => event === 'draft')[2].prompt, text)
 })
 
 test('a new pointer gesture after streaming clears the recovered snapshot before reselecting', () => {

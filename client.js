@@ -3460,7 +3460,7 @@ var module = { exports: {} };
 		 */
 
 		//#region constants
-		const CLIENT_VERSION = "1.6.6";
+		const CLIENT_VERSION = "1.6.8";
 		const STYLE_ID = "dsh-selection-group-style";
 		const MARKER_ATTR = "data-dsh-selection-group";
 		const SELECTION_API_KEY = "__DSH_SELECTION_GROUP_SELECTION__";
@@ -3477,7 +3477,7 @@ var module = { exports: {} };
 		const ANNOTATION_BAR_CLASS = "dsh-ann-bar";
 		const ANNOTATION_CARD_CLASS = "dsh-ann-card";
 		/**
-		 * The Side Chat surface this bundle talks to: `dsh-better-sidebar`'s own host
+		 * The legacy Side Chat surface: `dsh-better-sidebar`'s own host
 		 * route and the tab type that owns the per-session Side Chat view.
 		 *
 		 * The sidebar service (`ctx.betterSidebar`) is the extension face that plugin
@@ -3489,7 +3489,7 @@ var module = { exports: {} };
 		 *
 		 * The thread is created with an EMPTY question (that plugin's Codex-style
 		 * immediate create) and the selection is then placed in the tab's own composer
-		 * as a quote: nothing is sent, so opening a side chat costs no tokens and the
+		 * as plain text: nothing is sent, so opening a side chat costs no tokens and the
 		 * person decides when — and whether — the context is submitted.
 		 *
 		 * Reaching a neighbour's route and its DOM is a deliberate coupling, so every
@@ -3500,6 +3500,8 @@ var module = { exports: {} };
 		 */
 		const SIDECHAT_ROUTE = "sidebar/api/sidechat.start";
 		const SIDECHAT_TAB_TYPE = "sidechat";
+		const NATIVE_SIDECHAT_ADDRESS = "dsh-resource://sidechat/session/";
+		const NATIVE_SIDECHAT_LIST_TIMEOUT_MS = 10000;
 		/**
 		 * The key `dsh-better-sidebar` keeps its last thread per session under, so a tab
 		 * that opens later reattaches to the thread instead of minting a second one.
@@ -3614,7 +3616,8 @@ var module = { exports: {} };
 			return !operation.controller.signal.aborted && !operation.layer.disposed
 				&& actionsOwner === operation.layer && liveLayers.has(operation.layer)
 				&& window[ACTIONS_KEY] === operation.layer.actions
-				&& currentSessionId(operation.ctx) === operation.sessionId;
+				&& currentSessionId(operation.ctx) === operation.sessionId
+				&& (operation.mounted === undefined || operation.mounted.getSnapshot() === operation.sessionId);
 		}
 
 		function checkSidechatOperation(operation) {
@@ -4185,7 +4188,7 @@ var module = { exports: {} };
 			catch (_) { /* the toolbar may already be gone */ }
 		}
 
-		//#region 侧边对话 (dsh-better-sidebar)
+		//#region 侧边对话
 		/** A real service, not whatever a context's `get` handed back. */
 		function isSidebarService(service) {
 			return service !== null && service !== undefined && typeof service === "object" && typeof service.openTab === "function";
@@ -4204,21 +4207,54 @@ var module = { exports: {} };
 				if (get === null)
 					return null;
 				const service = get("betterSidebar") ?? null;
-				return isSidebarService(service) ? service : null;
+				if (!isSidebarService(service))
+					return null;
+				// Better Sidebar 0.35 removed its own creation route and composer.
+				const [major, minor] = String(service.version ?? "").split(".").map(Number);
+				return major > 0 || minor >= 35 ? null : service;
 			}
 			catch (_) {
 				return null;
 			}
 		}
 
+		function nativeSidechatServices(ctx) {
+			try {
+				const remote = ctx.get?.("remote.sidechat");
+				const sidebar = ctx.get?.("sidebarRight");
+				const tabs = ctx.get?.("sidebarRightTabs");
+				const sessions = ctx.sessions;
+				const input = ctx.conversation?.input;
+				if (typeof remote?.fork !== "function" || typeof sidebar?.openResourceIn !== "function"
+					|| typeof sidebar?.tabsIn !== "function" || typeof sidebar?.mounted?.getSnapshot !== "function"
+					|| !tabs?.get?.(SIDECHAT_TAB_TYPE) || typeof sessions?.retain !== "function"
+					|| typeof sessions.list?.subscribe !== "function" || typeof input?.requestDraftInitialization !== "function")
+					return null;
+				return { remote, sidebar, sessions, input };
+			}
+			catch (_) {
+				return null;
+			}
+		}
+
+		function nativeSidechatCanFork(native, sessionId) {
+			if (sessionId === null || native.sidebar.mounted.getSnapshot() !== sessionId)
+				return false;
+			const origin = native.sessions.list.getSnapshot().byId?.[sessionId]?.origin;
+			return origin !== "side" && origin !== "subagent";
+		}
+
 		/** Whether the 侧边对话 action can work right now. */
 		function sidechatAvailable(ctx) {
-			const service = sidebarService(ctx);
+			const native = nativeSidechatServices(ctx);
+			const legacy = native === null ? sidebarService(ctx) : null;
+			const enabled = native === null ? legacy !== null
+				: nativeSidechatCanFork(native, currentSessionId(ctx));
 			recordDiagnostics({
-				sidechatEnabled: service !== null,
-				sidechatService: service === null ? "missing" : String(service.version || "present")
+				sidechatEnabled: enabled,
+				sidechatService: native !== null ? "native" : legacy === null ? "missing" : String(legacy.version || "present")
 			});
-			return service !== null;
+			return enabled;
 		}
 
 		/**
@@ -4265,15 +4301,67 @@ var module = { exports: {} };
 			return `${characters.slice(0, SIDECHAT_MAX_CHARS).join("")}…`;
 		}
 
-		/**
-		 * The text the action puts in the side chat's own composer: the selection,
-		 * verbatim — no wrapper, no `>` prefix, no heading. It reads as if the person
-		 * had pasted it themselves, which is the point: they add their own question and
-		 * send when they are ready. The thread is NOT sent, so opening a side chat costs
-		 * no tokens either.
-		 */
-		function sidechatInsertText(text) {
-			return text;
+		async function waitForNativeSidechat(list, childId, operation) {
+			let unsubscribe, timer;
+			try {
+				await awaitSidechatOperation(new Promise((resolve, reject) => {
+					const check = () => { if (list.getSnapshot().byId[childId] !== undefined) resolve(); };
+					unsubscribe = list.subscribe(check);
+					timer = setTimeout(() => reject(new Error("the new side conversation did not appear in the session list")), NATIVE_SIDECHAT_LIST_TIMEOUT_MS);
+					check();
+				}), operation);
+			}
+			finally {
+				clearTimeout(timer);
+				unsubscribe?.();
+			}
+		}
+
+		function archiveUnusedNativeSidechat(remote, childId) {
+			// The Host checks for any real activity before archiving. Cleanup may be
+			// unavailable if the official plugin itself has just been disabled.
+			void Promise.resolve().then(() => remote.archiveUnused?.({ sessionId: childId })).catch(() => {});
+		}
+
+		async function openNativeSidechat(services, sessionId, text, english, operation) {
+			const { remote, sidebar, sessions, input } = services;
+			let childId, reference, opened = false, abandoned = false;
+			try {
+				checkSidechatOperation(operation);
+				const fork = remote.fork({ sessionId, titlePrefix: english ? "Side conversation" : "侧边对话" }).then(result => {
+					const id = result.ok ? result.value.sessionId
+						: result.error?.code === "session/workspace-attach-failed" ? result.error.details?.sessionId : undefined;
+					if (typeof id !== "string" || id === "" || id === sessionId)
+						throw new Error(result.error?.message ?? "the side conversation service returned no new session id");
+					childId = id;
+					if (abandoned) archiveUnusedNativeSidechat(remote, id);
+				});
+				await awaitSidechatOperation(fork, operation);
+				checkSidechatOperation(operation);
+				await waitForNativeSidechat(sessions.list, childId, operation);
+				checkSidechatOperation(operation);
+				// Keep the child binding alive until the native sidebar pins its own
+				// reference. Only write to that binding's draft, without submitting it.
+				reference = sessions.retain(childId, { source: "sidechat", facets: { conversation: true }, connection: false });
+				if (input.requestDraftInitialization(reference.binding, { prompt: text, whenDraftExists: "append" }) !== "applied")
+					throw new Error("the new side conversation refused the draft");
+				const address = NATIVE_SIDECHAT_ADDRESS + encodeURIComponent(childId);
+				sidebar.openResourceIn(sessionId, address, { kind: SIDECHAT_TAB_TYPE });
+				opened = sidebar.tabsIn(sessionId).some(tab => tab.contentId === address);
+				if (!opened)
+					throw new Error("the new side conversation tab did not open");
+				return { ok: true, childId };
+			}
+			catch (error) {
+				return { ok: false, childId, error: error?.message ?? String(error) };
+			}
+			finally {
+				if (!opened) {
+					abandoned = true;
+					if (childId !== undefined) archiveUnusedNativeSidechat(remote, childId);
+				}
+				reference?.release();
+			}
 		}
 
 		/**
@@ -4608,10 +4696,9 @@ var module = { exports: {} };
 		 *
 		 * The excerpt is read and the shared box is closed IN THIS TURN (the click's own
 		 * turn, where the selection is still alive). What follows is asynchronous:
-		 * create an empty thread, open its tab, wait for that tab's composer to mount,
-		 * then write the text into it verbatim. Nothing is sent, so nothing is billed
-		 * until the person presses send themselves. A second press while one is in
-		 * flight is ignored rather than racing it.
+		 * create a thread and write the draft through the native binding or the legacy
+		 * tab composer. The person decides whether to send it. A second press while
+		 * one is in flight is ignored rather than racing it.
 		 */
 		function sideChatAction(ctx, layer) {
 			const english = ctxIsEnglish(ctx);
@@ -4648,8 +4735,11 @@ var module = { exports: {} };
 							: "无法确定当前会话，侧边对话没有创建。");
 						return;
 					}
-					const insert = sidechatInsertText(truncateSidechatText(text));
-					const operation = { ctx, layer, sessionId, controller: new window.AbortController(), unsubscribers: [] };
+					const insert = truncateSidechatText(text);
+					const native = nativeSidechatServices(ctx);
+					if (native === null ? sidebarService(ctx) === null : !nativeSidechatCanFork(native, sessionId))
+						return;
+					const operation = { ctx, layer, sessionId, mounted: native?.sidebar.mounted, controller: new window.AbortController(), unsubscribers: [] };
 					operation.cancel = () => cancelSidechatOperation(operation);
 					window[SIDECHAT_OPERATION_KEY] = operation;
 					sidechatOperation = operation;
@@ -4660,12 +4750,15 @@ var module = { exports: {} };
 						if (!sidechatOperationActive(operation)) cancelSidechatOperation(operation);
 					};
 					try {
-						for (const source of [ctx.get?.("uiSession")?.adapter?.current, ctx.sessions?.list]) {
+						for (const source of [ctx.get?.("uiSession")?.adapter?.current, ctx.sessions?.list, operation.mounted]) {
 							const unsubscribe = source?.subscribe?.(onSession);
 							if (typeof unsubscribe === "function") operation.unsubscribers.push(unsubscribe);
 						}
 					} catch (_) { /* older hosts use the heartbeat fallback */ }
-					prepareSideChat(ctx, sessionId, operation).then(async (result) => {
+					const opened = native === null
+						? prepareSideChat(ctx, sessionId, operation)
+						: openNativeSidechat(native, sessionId, insert, english, operation);
+					opened.then(async (result) => {
 						checkSidechatOperation(operation);
 						if (result.ok === false) {
 							recordDiagnostics({
@@ -4676,6 +4769,10 @@ var module = { exports: {} };
 							showSidechatNotice(english
 								? `Side chat failed: ${String(result.error)}`
 								: `侧边对话失败：${String(result.error)}`);
+							return;
+						}
+						if (native !== null) {
+							recordDiagnostics({ sidechatLast: "inserted", sidechatLastThread: result.childId, sidechatLastError: null });
 							return;
 						}
 						// The tab mounts asynchronously (its view is a lazy chunk), so wait

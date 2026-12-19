@@ -1,7 +1,7 @@
 {
   "name": "dsh-selection-group",
-  "version": "1.6.6",
-  "description": "Selection Toolbar (dsh-selection-group): one self-contained DSH selection toolbar — a single hover box offering annotate, quote and side chat, with neither upstream plugin installed.",
+  "version": "1.6.8",
+  "description": "Select conversation text in DSH to annotate, quote, or place it in a side chat.",
   "icon": "./icon.svg",
   "type": "module",
   "main": "lib/index.js",
@@ -54,7 +54,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.0-rc.2 <0.2.3-0"
+    "dsh": ">=0.2.0-rc.2 <0.2.3-0 || >=0.3.0-rc.2 <0.3.1-0"
   },
   "keywords": [
     "dsh",

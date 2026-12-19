@@ -8,15 +8,17 @@ A selection toolbar plugin for [DeepSeek Harness](https://github.com/deepseek-ai
 
 | Item | Current version / requirement |
 | --- | --- |
-| Plugin | `1.6.6` (package: `dsh-selection-group`) |
-| DSH | `>=0.2.0-rc.2 <0.2.3-0` |
+| Plugin | `1.6.8` (package: `dsh-selection-group`) |
+| DSH | `>=0.2.0-rc.2 <0.2.3-0` or `>=0.3.0-rc.2 <0.3.1-0` |
 | License | [MIT](./LICENSE) |
 
 ## Features
 
 - **Annotate**: add notes to selected text and send them with your next message. Pending annotations appear in a reserved row on the left of the input area.
 - **Quote**: insert the excerpt into the current composer as a native quote when available. Older DSH versions use the plugin’s fallback.
-- To use **Side chat**, first install and enable `dsh-better-sidebar` in DSH. The button creates an empty thread and places the excerpt in its draft for you to edit and send. Excerpts are limited to 4,000 characters.
+- **Side chat** places the excerpt in a new conversation’s draft for you to edit and send. Excerpts are limited to 4,000 characters.
+  - On DSH 0.3.0, install and enable the [official Side conversation plugin](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/experimental/client-ui-sidechat) (`@deepseek-ai/dsh-client-ui-sidechat`) that matches your DSH version. For example, DSH 0.3.0-rc.4 uses the 0.3.0-rc.4 build of the plugin.
+  - On DSH 0.2.x, install and enable a compatible version of Better Sidebar (`dsh-better-sidebar` before 0.35.0) that provides its own side conversations.
 - Select across messages within one main conversation, including across copy and status controls.
 - The toolbar appears on pointer release or immediately for keyboard selections. Cancelling dismisses it; streaming rerenders preserve the original excerpt for recovery.
 - Sidebars, file previews, inputs and editable areas do not show the toolbar. Text selected directly inside buttons is excluded.
@@ -89,7 +91,7 @@ npm run build
 npm test
 ```
 
-The **138 automated tests** cover quote preferences, cross-message selections, annotation layout, cancellation and streaming recovery, side-chat ownership, and plugin lifecycle. Chrome fixtures also cover annotation layout in normal and narrow windows and with a message queue.
+Automated tests cover quote preferences, cross-message selections, annotation layout, cancellation and streaming recovery, both side-chat integrations, and plugin lifecycle. Chrome fixtures also cover annotation layout in normal and narrow windows and with a message queue.
 
 `client.js` is generated from `src/`, `vendor/` and `patches/`; do not edit it by hand. `npm test` checks bundle consistency before running tests.
 

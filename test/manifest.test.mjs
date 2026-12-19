@@ -26,7 +26,7 @@ const ICON_MEDIA_TYPES = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp'])
 const MAX_ICON_BYTES = 256 * 1024
 
 test('DSH compatibility is declared in the top-level engines field', () => {
-  assert.equal(manifest.engines?.dsh, '>=0.2.0-rc.2 <0.2.3-0')
+  assert.equal(manifest.engines?.dsh, '>=0.2.0-rc.2 <0.2.3-0 || >=0.3.0-rc.2 <0.3.1-0')
   assert.equal(manifest.dsh?.engines, undefined)
 })
 
